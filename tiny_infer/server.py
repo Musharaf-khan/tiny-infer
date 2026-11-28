@@ -47,7 +47,7 @@ def make_engine_config(args):
                         kv_cache_gb=args.kv_cache_gb, gpu_memory_utilization=args.gpu_memory_utilization,
                         enable_chunked_prefill=not args.no_chunked_prefill,
                         enable_prefix_caching=args.prefix_caching, use_custom_kernels=args.custom_kernels,
-                        use_cuda_graphs=args.cuda_graphs,
+                        use_cuda_graphs=args.cuda_graphs, async_scheduling=args.async_scheduling,
                         attention_partition_size=args.attention_partition_size)
 
 
@@ -77,6 +77,8 @@ def spawn_engine_worker(args):
         cmd += ["--custom-kernels"]
     if args.cuda_graphs:
         cmd += ["--cuda-graphs"]
+    if args.async_scheduling:
+        cmd += ["--async-scheduling"]
     proc = subprocess.Popen(cmd)
     deadline = time.time() + 120
     last_err: OSError | None = None
@@ -327,6 +329,9 @@ def parse_args(argv=None):
     p.add_argument("--custom-kernels", action="store_true", help="use the Project 1 CUDA kernels")
     p.add_argument("--cuda-graphs", action="store_true",
                    help="capture the decode-only forward per batch bucket (G2; needs --custom-kernels)")
+    p.add_argument("--async-scheduling", action="store_true",
+                   help="prepare the next step's schedule on a worker thread while the GPU runs "
+                        "this step's forward (G5 slice 1; speculation only, default off)")
     p.add_argument("--attention-partition-size", type=int, default=128,
                    help="paged-attention split-K partition in tokens (128 default; 512 is the old value)")
     p.add_argument("--engine-process", action="store_true",

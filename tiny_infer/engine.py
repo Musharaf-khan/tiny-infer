@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 
@@ -15,6 +16,13 @@ from .scheduler import Scheduler, SchedulerOutput
 from .sequence import SamplingParams, Sequence, SeqStatus
 
 log = logging.getLogger("tiny_infer")
+
+# G5: placeholder token id appended to a sampled sequence while its real sampled token is
+# still unknown. Its value is never read: the next step's _prepare runs only after the
+# placeholder is replaced, and nothing reads token_ids during the forward window (the
+# speculation worker only reads token *values* of waiting sequences' prompts, which have
+# no placeholders). 0 is the pad id in the test model and reads as an obvious sentinel.
+_PLACEHOLDER_TOKEN_ID = 0
 
 
 @dataclass
@@ -72,6 +80,12 @@ class LLMEngine:
                 from .cuda_graphs import CUDAGraphRunner
                 self.graph_runner = CUDAGraphRunner(self.model, cfg)
         self.generator = torch.Generator(device=self.device).manual_seed(cfg.seed)
+        # G5 async scheduling: a speculatively prepared schedule for the next step, produced
+        # by a worker thread during the current step's forward. None when the flag is off,
+        # after a fallback, or when the previous step produced nothing to carry over.
+        self._spec: SchedulerOutput | None = None
+        self.spec_used = 0        # steps that ran on a speculative schedule
+        self.spec_fallback = 0    # speculations discarded (preemption need or worker error)
         # stats
         self.num_steps = 0
         self.peak_running = 0
@@ -189,6 +203,11 @@ class LLMEngine:
         return out
 
     def step(self) -> list[StepEvent]:
+        if self.cfg.async_scheduling:
+            return self._step_async()
+        return self._step_sync()
+
+    def _step_sync(self) -> list[StepEvent]:
         sched = self.scheduler.schedule()
         if sched.is_empty:
             return []
@@ -237,6 +256,136 @@ class LLMEngine:
             self.frag_samples.append(1.0 - live / used_slots)
         return events
 
+    # ------------------------------------------------------------------ async scheduling (G5)
+    def _speculate_next(self, box: dict) -> None:
+        """Worker thread: compute the next step's schedule from the projected post-step state.
+
+        Never preempts (Scheduler.schedule(allow_preempt=False)): the speculative pass may
+        only admit sequences and allocate blocks for the next token, so its output can be
+        kept or discarded without corrupting scheduler state. It runs while the main thread
+        is inside the forward, and touches only scheduler/block-manager state, which the
+        main thread does not touch until this worker is joined."""
+        try:
+            box["out"] = self.scheduler.schedule(allow_preempt=False)
+        except Exception as e:  # noqa: BLE001 - speculation must never kill the engine loop
+            box["error"] = e
+
+    def _step_async(self) -> list[StepEvent]:
+        """One step with G5 async scheduling: the next step's schedule is computed on a worker
+        thread while this step's forward runs on the GPU.
+
+        Pipeline per step:
+          1. Take the speculatively prepared schedule from the previous step (already
+             repaired), or schedule fresh if there is none. Rows for sequences that were
+             aborted between steps are dropped: they are no longer RUNNING.
+          2. Build the input tensors, then apply the schedule-dependent bookkeeping early
+             (num_computed_tokens advance) and append a placeholder token to each sampled
+             sequence, so the projected post-step state is visible to the speculation: a
+             decode sequence then shows exactly one uncomputed token, its next input.
+          3. Start the worker thread computing the next schedule from that projected state
+             while the main thread runs the forward and samples.
+          4. After sampling, replace the placeholders with the real tokens, join the worker,
+             and finish sequences exactly as the synchronous path does. register_full_blocks
+             stays here (after sampling) because it hashes real token values for the prefix
+             cache; publishing it one step late in the speculative schedule is conservative,
+             never wrong.
+          5. Repair the speculative schedule: drop any sequence that finished in this step.
+             A worker error or an empty repaired schedule falls back to a fresh synchronous
+             schedule on the next step. Admissions the speculation made stay either way:
+             they are valid scheduler operations, so discarding the output loses nothing
+             except one step of scheduling work.
+
+        Honest limits of this slice: only the schedule() call is overlapped, not _prepare
+        (tensor building still runs on the main thread after sampling). The win is the
+        scheduler + block-manager work hidden behind the forward; moving _prepare's
+        structural work into the worker is the follow-up, then the T4 measurement.
+        """
+        sched = self._spec
+        self._spec = None
+        if sched is not None:
+            sched.scheduled = [(s, n) for s, n in sched.scheduled if s.status is SeqStatus.RUNNING]
+            if sched.is_empty:
+                sched = None
+        if sched is None:
+            sched = self.scheduler.schedule()
+            if sched.is_empty:
+                return []
+        else:
+            self.spec_used += 1
+        t0 = time.perf_counter()
+        for s, _ in sched.scheduled:
+            if s.first_scheduled_time is None:
+                s.first_scheduled_time = t0
+        input_ids, md, order, sample_seqs, nd, npf = self._prepare(sched)
+        for s, n in order:
+            s.num_computed_tokens += n
+        for s in sample_seqs:
+            s.token_ids.append(_PLACEHOLDER_TOKEN_ID)
+        box: dict = {}
+        worker = threading.Thread(target=self._speculate_next, args=(box,),
+                                  name="tiny-infer-spec", daemon=True)
+        worker.start()
+        try:
+            if self.graph_runner is not None and npf == 0 and nd > 0:
+                logits = self.graph_runner.run(input_ids, md, self.kv)
+                if logits is None:            # batch larger than the biggest bucket: eager fallback
+                    logits = self.model.forward(input_ids, md, self.kv)
+            else:
+                logits = self.model.forward(input_ids, md, self.kv)
+        except Exception:
+            worker.join()
+            raise
+        tokens = self._sample(logits, sample_seqs) if sample_seqs else []   # .tolist() syncs the GPU
+        for s, tok in zip(sample_seqs, tokens):
+            s.token_ids[-1] = tok            # replace the placeholder with the sampled token
+        worker.join()
+        now = time.perf_counter()
+        self.step_times.append((nd, npf, now - t0))
+        self.num_steps += 1
+        spec = box.get("out")
+        if box.get("error") is not None:
+            log.warning("async scheduling speculation failed (%s); falling back to a fresh schedule",
+                        box["error"])
+            spec = None
+            self.spec_fallback += 1
+        for s, n in order:
+            self.bm.register_full_blocks(s)
+        events = []
+        finished: set[int] = set()
+        for s, tok in zip(sample_seqs, tokens):
+            if s.first_token_time is None:
+                s.first_token_time = now
+            s.token_times.append(now)
+            reason = None
+            if not s.params.ignore_eos and tok in self.eos_ids:
+                reason = "stop"
+            elif tok in s.params.stop_token_ids:
+                reason = "stop"
+            elif s.num_output_tokens >= s.params.max_tokens or s.num_tokens >= self.cfg.max_model_len:
+                reason = "length"
+            if reason:
+                s.finish_time = now
+                self.scheduler.finish(s, reason)
+                finished.add(s.seq_id)
+            events.append(StepEvent(s, tok, reason is not None))
+        # stats: concurrency and KV waste (allocated-but-unused token slots)
+        running = self.scheduler.running
+        self.peak_running = max(self.peak_running, len(running))
+        used_slots = self.bm.num_used_blocks * self.cfg.block_size
+        if used_slots and not self.cfg.enable_prefix_caching:
+            live = sum(s.num_tokens for s in running)
+            self.frag_samples.append(1.0 - live / used_slots)
+        # Repair the speculative schedule: drop sequences that finished in this step. A
+        # sequence admitted only because a finish freed blocks waits one step; that is the
+        # documented cost of speculating, and it never loses or duplicates a token.
+        if spec is not None:
+            if finished:
+                spec.scheduled = [(s, n) for s, n in spec.scheduled if s.seq_id not in finished]
+            if spec.is_empty:
+                spec = None
+        self._spec = spec
+        return events
+
     # ------------------------------------------------------------------ offline helper
     def generate(self, prompts: list[str | list[int]], params: SamplingParams | list[SamplingParams] | None = None
                  ) -> list[Sequence]:
@@ -251,5 +400,7 @@ class LLMEngine:
         d.update(steps=self.num_steps, peak_running=self.peak_running,
                  preemptions=self.scheduler.num_preemptions,
                  mean_kv_waste=(sum(self.frag_samples) / len(self.frag_samples)) if self.frag_samples else 0.0,
-                 kv_mode=self.cfg.kv_mode, custom_kernels=self.cfg.use_custom_kernels)
+                 kv_mode=self.cfg.kv_mode, custom_kernels=self.cfg.use_custom_kernels,
+                 async_scheduling=self.cfg.async_scheduling,
+                 spec_used=self.spec_used, spec_fallback=self.spec_fallback)
         return d

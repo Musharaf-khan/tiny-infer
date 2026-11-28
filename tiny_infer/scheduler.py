@@ -66,7 +66,17 @@ class Scheduler:
         self.waiting.appendleft(seq)
         out.preempted.append(seq)
 
-    def schedule(self) -> SchedulerOutput:
+    def schedule(self, allow_preempt: bool = True) -> SchedulerOutput:
+        """Build one step's batch.
+
+        allow_preempt=False (G5 speculative scheduling): never preempt. If a decode sequence
+        cannot get a KV slot, stop the decode pass there and return the partial batch built
+        so far; prefill continuation and admissions still run. The caller must treat the
+        result as advisory: sequences that finish in the current step are dropped from it
+        before use, and a partial batch only delays the blocked sequences by one step.
+        With preemption disabled the speculative pass can only add work (admit sequences,
+        allocate blocks for the next token); it never frees or resets anything, so keeping
+        or discarding its output is always safe."""
         out = SchedulerOutput()
         budget = self.budget
         scheduled_ids: set[int] = set()
@@ -78,11 +88,17 @@ class Scheduler:
             if seq.num_uncomputed != 1:
                 i += 1
                 continue
+            blocked = False
             while not self.bm.can_append_slot(seq):
+                if not allow_preempt:
+                    blocked = True
+                    break
                 victim = self.running[-1]
                 self._preempt(victim, out)
                 if victim is seq:
                     break
+            if blocked:
+                break                       # KV pool full: leave this seq and later ones for the next step
             if seq.status != SeqStatus.RUNNING:
                 continue          # seq preempted itself; running[i] is now the next one
             self.bm.append_slot(seq)

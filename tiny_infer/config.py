@@ -87,6 +87,16 @@ class EngineConfig:
                                           # launching every kernel. Requires use_custom_kernels
                                           # and a CUDA device; otherwise the engine stays eager.
                                           # GPU verification pending (Colab T4).
+    async_scheduling: bool = False        # G5 slice 1: while the GPU runs this step's forward,
+                                          # a worker thread computes the NEXT step's schedule
+                                          # (speculatively: it assumes no sequence finishes in
+                                          # this step, and it never preempts). After sampling,
+                                          # finished sequences are dropped from that schedule
+                                          # and it is used for the next step; any preemption
+                                          # need, error, or empty schedule falls back to a
+                                          # fresh synchronous schedule. Default off; the
+                                          # overlap only pays on CUDA, so the GPU measurement
+                                          # on the T4 is still pending.
     attention_partition_size: int = 128   # paged-attention split-K partition, in tokens; the kernel
                                           # bench measured 128 as 1.48-3.38x faster than 512 in every
                                           # shape (docs/kernels.md). Use 512 to switch back.
