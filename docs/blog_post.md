@@ -92,3 +92,43 @@ The full breakdown is in the repo.
 - **Decode is a bandwidth problem.** Almost every serving trick (batching, paging, GQA, quantised KV) is a way to read fewer bytes per useful token.
 
 Code, benchmarks and the T4 notebook that produces every number: github.com/Musharaf-khan/tiny-infer
+
+## Update: what changed since the first post (Nov 2026)
+
+*This section was added after the post above. Same rule applies: every number here is measured, and anything unmeasured says so.*
+
+The engine in the post is still the same design, but five pieces of the "what I'd do next" list have landed since, and one of them has a measured number. The headline has not changed: the only same-sweep vLLM comparison is still **58–71% of vLLM's throughput**, with lower time-to-first-token. What follows is what moved, and what is still only a landing, not a win.
+
+### The 128-token partition switch, measured end to end
+
+The post ended with a suspicion: smaller split-K partitions were already measured faster at the op level (1.48–3.38x), and the attention kernel sat at 15% of the T4's bandwidth. In November the default switched from 512 to 128 tokens (`--attention-partition-size 512` switches back), and the same serving sweep was run twice on the same Colab T4, once per partition size:
+
+| Users | Output tok/s, 128 | Output tok/s, 512 | 128 / 512 |
+|---:|---:|---:|---:|
+| 1 | 67.9 | 58.5 | **1.16x** |
+| 4 | 204.4 | 181.1 | **1.13x** |
+| 16 | 587.8 | 534.3 | **1.10x** |
+| 32 | 858.1 | 744.2 | **1.15x** |
+
+Latency moved the same way: inter-token latency p99 and time-per-output-token p50 were lower for 128 at every concurrency tested, except ITL p99 at 4 users (38.9 vs 38.7 ms), which is a wash. No errors in either sweep. The gain is smaller than the op-level 1.48–3.38x, as expected: attention is one part of a decode step. One provenance note: the raw results file from that Colab run was not retained, so these numbers are transcribed from the notebook output, not re-derived from a file in `results/`.
+
+What this does *not* change: read against the original vLLM column, the 128 numbers would put tiny-infer at roughly 68–84% of vLLM. That mixes two sweeps on different days, so it is an indication, not a measurement. Until a same-sweep vLLM rerun happens, the honest headline stays 58–71%.
+
+### Four slices that landed, none of them measured yet
+
+The other four changes are code, not numbers. Each is behind an opt-in flag, CPU-tested, and awaiting a T4 run before anyone claims it helps:
+
+1. **CUDA graphs for decode steps (`--cuda-graphs`).** The post guessed the batch-1 gap (16.6 ms step vs a 6.9 ms weight-read floor) was eager launch overhead. One graph is now captured per batch-size bucket and replayed for decode-only steps, with an eager fallback. Whether it closes the batch-1 gap is **GPU verification pending (Colab T4)**.
+2. **Engine in its own process (`--engine-process`).** The post measured 44.9 ms per decode step offline but 61.8 ms TPOT through the HTTP server at 64 users. The engine can now run in a separate process over localhost IPC, with detokenisation in the server process. Whether the split closes any of that gap is **GPU verification pending (Colab T4)**.
+3. **Fused RoPE + KV-cache write kernel.** One kernel now does the rotary embedding and writes the K/V straight into the paged cache, replacing the separate ops, with the old PyTorch code kept as the correctness oracle. The other half of the unfused glue, fused SiLU-mul, is still open; the glue totals 0.8 ms per batch-32 step. The kernel itself is **GPU verification pending (Colab T4)**.
+4. **Async scheduling (`--async-scheduling`).** The next step's schedule is now prepared on a worker thread while the GPU runs this step's forward, assuming no sequence finishes in the current step and never preempting; a bad guess falls back to a fresh synchronous schedule. The overlap itself is **GPU verification pending (Colab T4)**.
+
+### What else moved
+
+- The test suite grew from 29 tests to **94 passed, 1 skipped**, all CPU-runnable. The oracle discipline from the post is unchanged: greedy output must be identical to HuggingFace, including across the new features (graph replay, the engine-process split, the fused kernel, async scheduling).
+- The codebase grew with it: about 2,400 lines of engine Python and about 540 lines of CUDA/C++, up from the ~1,500 and ~480 the post quoted.
+- The honest negatives are unchanged, and worth repeating: the attention kernel still runs at 15% of bandwidth (no new step profile has been taken since the partition switch), and none of the four slices above has a GPU number yet. They are landings, not wins.
+
+### What would change the headline
+
+In order: a same-sweep vLLM rerun with the 128-token default; GPU measurements of the four slices above (decode step time with `--cuda-graphs` at batch 1/4/16/32, TPOT through HTTP with `--engine-process`, the fused RoPE kernel vs the unfused path, decode step time with `--async-scheduling`); then fused SiLU-mul, context-length bucketing for the graphs, and reconnect handling for a dropped engine connection. Until those measurements exist, the numbers in the post above are the measured state of the engine.
