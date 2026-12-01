@@ -142,6 +142,59 @@ The norm kernel's 10x applies to a share that was already small. The attention k
 
 This is also why the end-to-end gain grows with batch: the attention share grows with batch × context, while the weight-GEMM share stays almost flat.
 
+## Kernel 3 (planned): FlashAttention-style chunked prefill over paged context (G6)
+
+**Status (Dec 1, 2026): slice 1 landed the contract, not the kernel.** The prefill path
+is now one dispatchable op, `ops.chunked_prefill_attention` (`tiny_infer/ops.py`), with
+`chunked_prefill_attention_ref` as its PyTorch oracle and
+`tests/test_chunked_prefill_attention.py` pinning it against an independent fp64
+per-row-softmax oracle (whole-prompt and chunked cases, GQA 1/8, head_dim 64/128,
+chunks on and off block boundaries, shuffled physical blocks) plus engine-level
+token-identical checks against HF under a 7-token budget, with and without prefix
+caching. The CUDA kernel (slice 2) must satisfy that contract; it does not exist yet
+and no speedup is claimed for it.
+
+**What it replaces.** Today the reference gathers the cached prefix out of the block
+pool into a dense `[total, Hkv, hd]` K/V copy, `repeat_interleave`s it G times, and
+calls SDPA with a `[n, total]` causal-with-offset mask — per layer, per
+sequence-chunk. That is the same gather + materialise pattern the decode kernel
+removed: the K/V bytes are read once to build the copy and again by SDPA, and the
+copy is G times the cached data.
+
+**Design for slice 2 (to be built and measured on the Colab T4).**
+
+- **Grid:** one block per (KV head, query tile of QR rows), QR = 16 to start. Unlike
+  decode (one query row per sequence) prefill has n query rows per chunk to share
+  each K/V tile across, which is the reuse Project 1's `07_attention` prefill kernel
+  exploited: stage a K/V tile in shared memory once, use it for every query row in
+  the tile.
+- **K/V streaming:** loop over the key range in tiles of KT = 32 tokens. For tile
+  positions t < ctx, read the K/V row straight from the paged pool
+  (`slot = block_table[t / BS] * BS + t % BS`); for t >= ctx, read it from the dense
+  chunk K/V tensors (already in HBM, no cache round-trip). Never materialise the
+  dense `[total, Hkv, hd]` copy.
+- **Online softmax per query row:** running max + running sum, rescaled on each tile
+  exactly like the decode kernel's split-K merge (`w = sum * exp(max - max)`).
+- **Causal with offset, per tile:** query row j (absolute position ctx + j) attends
+  to keys t <= ctx + j. Tiles entirely past the diagonal are skipped; tiles straddling
+  it mask the extra columns; tiles fully below it take the fast path.
+- **GQA-shared loads:** one block handles one KV head and all G of its query heads,
+  as in the decode kernel, so each K/V row is read once and used G times.
+- **Shapes:** fp16 in, fp32 accumulate; HD 64/128, G 1/2/4/8, like the decode kernel.
+  Entry point `torch.ops.tiny_infer.chunked_prefill_attention`, hooked into the
+  existing `ops.chunked_prefill_attention` dispatcher; `kernels.self_test` gains a
+  kernel-vs-reference case (ragged ctx/n, shuffled blocks) before any number is quoted.
+- **What to measure on the T4:** kernel vs the reference op in isolation (chunk sizes
+  1/7/64/512, ctx 0/512/2048), then prefill-heavy end-to-end (long prompts, high
+  concurrency) — prefill is a small share of a decode-heavy serving sweep, so expect
+  the win to show on TTFT and on prompt-heavy loads, not on TPOT.
+
+**Honest negative, kept in advance.** Prefill chunks are short (the per-step token
+budget caps them) and the chunk's own K/V is already dense, so the kernel's win is
+bounded by the cached-prefix share of each chunk; a chunk that is mostly fresh tokens
+will look much like SDPA. The benchmark table decides whether slice 2 is worth
+keeping on by default.
+
 ## What I'd change next
 
 - Fuse RoPE with the K/V cache write (removes a read and write of K plus the `index_copy_`).

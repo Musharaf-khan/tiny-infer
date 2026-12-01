@@ -45,6 +45,45 @@ def rope_kv_write_ref(q, k, v, cos, sin, positions, slot_mapping, k_cache, v_cac
     return q, k
 
 
+def chunked_prefill_attention_ref(q, k_chunk, v_chunk, k_cache, v_cache, block_table, ctx, scale):
+    """One sequence's chunked-prefill attention over a paged KV cache.
+
+    q: [n, Hq, hd] (RoPE'd chunk queries); k_chunk, v_chunk: [n, Hkv, hd] (RoPE'd chunk K/V,
+    already written to the cache at this chunk's slots); k_cache/v_cache: [num_blocks,
+    block_size, Hkv, hd]; block_table: int32 [max_blocks] mapping logical blocks to physical
+    blocks; ctx: tokens already cached before this chunk. Returns [n, Hq, hd].
+
+    Query row j sits at absolute position ctx + j and attends to keys 0..ctx+j: the cached
+    prefix is gathered out of the block pool, the fresh chunk comes from k_chunk/v_chunk
+    directly (no round-trip back through the cache; the values are identical to what the
+    cache holds at those slots, they were just written there). This is the oracle for the
+    G6 FlashAttention-style kernel: same values, same causal-with-offset mask. It still
+    materialises a dense [total, Hkv, hd] K/V copy (plus a GQA repeat_interleave) per
+    layer per sequence-chunk; the kernel's job is to stream the paged K/V straight from
+    the pool instead.
+    """
+    n, Hq, hd = q.shape
+    _, bs, Hkv, _ = k_cache.shape
+    g = Hq // Hkv
+    qs = q.transpose(0, 1).unsqueeze(0)                                     # [1, Hq, n, hd]
+    if ctx == 0:     # whole prompt in this step: attend to the fresh K/V directly
+        ks = k_chunk.transpose(0, 1).unsqueeze(0).repeat_interleave(g, 1)
+        vs = v_chunk.transpose(0, 1).unsqueeze(0).repeat_interleave(g, 1)
+        o = F.scaled_dot_product_attention(qs, ks, vs, is_causal=True, scale=scale)
+        return o.squeeze(0).transpose(0, 1)
+    total = ctx + n
+    pos = torch.arange(ctx, device=q.device)
+    slots = block_table.long()[pos // bs] * bs + pos % bs
+    ks = torch.cat([k_cache.view(-1, Hkv, hd)[slots], k_chunk], dim=0)       # [total, Hkv, hd]
+    vs = torch.cat([v_cache.view(-1, Hkv, hd)[slots], v_chunk], dim=0)
+    ks = ks.transpose(0, 1).unsqueeze(0).repeat_interleave(g, 1)
+    vs = vs.transpose(0, 1).unsqueeze(0).repeat_interleave(g, 1)
+    qpos = torch.arange(ctx, total, device=q.device)
+    mask = torch.arange(total, device=q.device)[None, :] <= qpos[:, None]   # causal with offset
+    o = F.scaled_dot_product_attention(qs, ks, vs, attn_mask=mask, scale=scale)
+    return o.squeeze(0).transpose(0, 1)
+
+
 def paged_decode_attention_ref(q, k_cache, v_cache, block_tables, context_lens, scale, max_context_len):
     """Gather each sequence's K/V out of the block pool into a padded dense tensor, then SDPA.
 
@@ -114,6 +153,17 @@ def fused_add_rms_norm(x, residual, w, eps, use_custom=False):
         torch.ops.tiny_infer.fused_add_rms_norm(x, residual, w, eps)
         return x, residual
     return fused_add_rms_norm_ref(x, residual, w, eps)
+
+
+def chunked_prefill_attention(q, k_chunk, v_chunk, k_cache, v_cache, block_table, ctx, scale,
+                              use_custom=False):
+    """Dispatch point for the G6 FlashAttention-style kernel. Slice 1 (Dec 1, 2026) extracts the
+    prefill path into this seam and pins it with tests; the CUDA kernel lands in slice 2 and
+    hooks in here (torch.ops.tiny_infer.chunked_prefill_attention, same arguments plus the
+    output tensor), with no call-site change. Until then this is the PyTorch reference above,
+    on CPU and on GPU alike; use_custom is accepted now so the signature is already final."""
+    return chunked_prefill_attention_ref(q, k_chunk, v_chunk, k_cache, v_cache, block_table, ctx,
+                                         scale)
 
 
 def paged_decode_attention(q, k_cache, v_cache, block_tables, context_lens, scale, max_context_len,

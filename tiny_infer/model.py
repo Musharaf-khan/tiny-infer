@@ -126,34 +126,19 @@ class LlamaModel:
 
     def _attention(self, q, k, v, layer: int, kv: KVCache, md: AttentionMetadata):
         """q: [T, Hq, hd]; k, v: [T, Hkv, hd] (already written to the cache). Returns [T, Hq*hd]."""
-        cfg = self.cfg
         out = torch.empty_like(q)
         nd = md.num_decode
         if nd:
             out[:nd] = ops.paged_decode_attention(
                 q[:nd], kv.k[layer], kv.v[layer], md.decode_block_tables, md.decode_context_lens,
                 self.scale, md.max_decode_context, self.use_custom_kernels, self.attention_partition_size)
-        groups = cfg.num_heads // cfg.num_kv_heads
-        bs = kv.block_size
+        # Prefill rows go through the chunked-prefill op (G6 slice 1): one call per sequence-chunk,
+        # causal attention over the cached prefix (paged) plus this chunk, via ops.py. The CUDA
+        # kernel hooks into that dispatcher in slice 2; the reference path is unchanged here.
         for start, n, ctx, table in md.prefills:
-            qs = q[start:start + n].transpose(0, 1).unsqueeze(0)            # [1, Hq, n, hd]
-            if ctx == 0:     # whole prompt in this step: attend to the fresh K/V directly
-                ks = k[start:start + n].transpose(0, 1).unsqueeze(0)
-                vs = v[start:start + n].transpose(0, 1).unsqueeze(0)
-                ks, vs = ks.repeat_interleave(groups, 1), vs.repeat_interleave(groups, 1)
-                o = F.scaled_dot_product_attention(qs, ks, vs, is_causal=True, scale=self.scale)
-            else:            # chunk / prefix hit: attend to cached context + this chunk
-                total = ctx + n
-                pos = torch.arange(total, device=q.device)
-                slots = table.long()[pos // bs] * bs + pos % bs
-                ks = kv.k[layer].view(-1, cfg.num_kv_heads, cfg.head_dim)[slots]
-                vs = kv.v[layer].view(-1, cfg.num_kv_heads, cfg.head_dim)[slots]
-                ks = ks.transpose(0, 1).unsqueeze(0).repeat_interleave(groups, 1)
-                vs = vs.transpose(0, 1).unsqueeze(0).repeat_interleave(groups, 1)
-                qpos = torch.arange(ctx, total, device=q.device)
-                mask = pos[None, :] <= qpos[:, None]                         # causal with offset
-                o = F.scaled_dot_product_attention(qs, ks, vs, attn_mask=mask, scale=self.scale)
-            out[start:start + n] = o.squeeze(0).transpose(0, 1)
+            out[start:start + n] = ops.chunked_prefill_attention(
+                q[start:start + n], k[start:start + n], v[start:start + n],
+                kv.k[layer], kv.v[layer], table, ctx, self.scale, self.use_custom_kernels)
         return out.reshape(q.shape[0], -1)
 
     # ------------------------------------------------------------------ forward
